@@ -1,0 +1,30 @@
+# ===== 知识库模板 .gitignore =====
+# 运行环境（含绝对路径，不可移植，复制后需重建）
+.venv/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# Qdrant 运行时锁/临时
+.qdrant/.lock
+.qdrant/fastembed_cache/tmp/
+
+# SQLite/Qdrant 事务临时文件（进程异常退出时可能残留）
+*-journal
+*-wal
+*-shm
+
+# Manifest（可重建，不需版本管理）
+_meta/file_manifest.json
+
+# 系统/工具残留垃圾
+._*
+.DS_Store
+Thumbs.db
+
+# 说明：
+# - 模型缓存 .qdrant/fastembed_cache/（约4.3GB）建议保留在模板内，避免新库重下；
+#   如用 git 管理且嫌大，可在此放开注释忽略它，但新环境首次运行需联网重新下载。
+# .qdrant/fastembed_cache/
