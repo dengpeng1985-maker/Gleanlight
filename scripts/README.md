@@ -84,11 +84,12 @@ D:\Apps\Python312\python.exe -m venv <KB路径>\.venv
 | `index` | 提纯/知识更新 | `kb.py index <md>` 或 `kb.py index --all` |
 | `dedup` | 提纯查重 | `kb.py dedup --text "摘要"` 或 `--file <md> --exclude <kb_id>` |
 | `ingest-source` | 清洗入库 | `kb.py ingest-source <raw_md>` |
-| `batch-index` | **批量**提纯/重索引（增量） | `kb.py batch-index <knowledge目录> [--resume] [--force] [--batch-size 64]` |
-| `batch-ingest` | **批量**清洗入库（增量向量化） | `kb.py batch-ingest <sources目录> [--resume] [--force] [--batch-size 64]` |
+| `batch-index` | **批量**提纯/重索引（增量 + 流式批处理） | `kb.py batch-index <knowledge目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` |
+| `batch-ingest` | **批量**清洗入库（增量 + 流式批处理） | `kb.py batch-ingest <sources目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` |
 | `archive` | 归档 | `kb.py archive <kb_id> --original-path <路径>` |
 | `restore` | 恢复 | `kb.py restore <kb_id> --file <md>` |
-| `audit` | 巡检 | `kb.py audit`（文件↔向量一致性 + metadata 异常）|
+| `fix-format` | 格式合规修复（**默认预览**，`--apply` 才执行） | `kb.py fix-format <目录或文件> [--level standard] [--apply] [--no-reindex] [--target auto]` |
+| `audit` | 巡检 | `kb.py audit`（文件↔向量一致性 + metadata 异常 + 格式合规 + manifest 漂移）|
 | `status` | 通用 | `kb.py status`（各 collection 点数 + 日志统计）|
 | `pending` | 提纯状态流转 | `kb.py pending <raw_id> --status <processing\|done\|failed>` |
 | `cleanup-vectors` | 清理孤儿向量 | `kb.py cleanup-vectors --collection <名称>` |
@@ -100,7 +101,7 @@ AI 调用规范见知识库根目录 `AGENTS.md` 第 G 节。
 
 职责只管**文件格式转换 + 写 pending_raw**，不碰向量化（向量化交给 `kb.py batch-ingest`，职责分离）。
 
-调用：`python scripts/ingest_inbox.py <inbox目录> [--sources-dir <目录>] [--db <logs.db>] [--dry-run]`
+调用：`python scripts/ingest_inbox.py <inbox目录> [--sources-dir <目录>] [--db <logs.db>] [--dry-run] [--move-processed-to <目录>] [--move-failed-to <目录>]`
 
 | 内置转换 | 说明 |
 |---|---|
@@ -108,6 +109,104 @@ AI 调用规范见知识库根目录 `AGENTS.md` 第 G 节。
 | `.ipynb` | JSON 解析 → 提取 markdown/code cells（跳过 outputs）→ 生成 .md |
 
 外部工具路由（预留接口，未实现则报告"需安装"）：PDF→pdf_extract.py、Word/Excel/PPT→office_extract.py、图片→ocr_extract.py、音视频→asr_extract.py
+
+#### inbox 原文件处理（v1.1 起）
+
+**默认行为**：转换完成后，inbox 原文件**保留在原位置不动**（向后兼容旧用法）。
+
+如需同时清理 inbox，使用以下可选参数：
+
+| 参数 | 行为 |
+|---|---|
+| `--move-processed-to <目录>` | 转换成功且 sources 已写入的原文件，移动到该目录下 `<YYYY-MM>/` 子目录（推荐：`00-inbox/.processed/`）|
+| `--move-failed-to <目录>` | 转换失败 / 需外部工具的原文件，移动到该目录下 `<YYYY-MM>/` 子目录（推荐：`00-inbox/.failed/`）|
+
+> ⚠️ **移动而非删除**——符合"不物理删除知识资产"原则，文件可恢复。
+> ⚠️ **只移成功项**：`--move-processed-to` 不会动失败/需外部工具的文件，避免误清未处理资料。
+> ⚠️ **同名防覆盖**：目标目录已存在同名文件时自动追加 `__dup<N>` 后缀。
+
+输出 JSON 报告新增字段：`moved_processed`、`moved_failed`、`moved_processed_errors`、`moved_failed_errors`（仅当参数指定时出现）。
+
+> **格式规范化**：转换时自动对生成的 Raw 正文调用 `normalize_markdown(level="standard")`（见 4.3），规范表格/标题/代码块空行等。报告字段 `normalize_violations_total`（B5/B6 只报告项数量）、`normalize_available`（依赖是否就绪）。
+
+### 4.3 normalize_markdown — Markdown 格式规范化（共享规则，kb_common.py）
+
+**单点定义，三处复用**：`ingest_inbox.py` 转换 / `kb.py fix-format` / `kb.py audit` 检测，确保规则一致。
+
+**为什么需要**：外部资料（网页剪藏、导出文档）常不符合 GFM 严格规范——典型如**表格上下方缺空行导致整个表格不渲染**、标题/代码块紧贴正文。该函数把这类问题在入库时自动修正，并作为巡检指标常态化监控。
+
+**三档级别**（`level` 参数）：
+
+| 级别 | 范围 | 适用 |
+|---|---|---|
+| `minimal` | 仅 A1~A4（核心空行规范）| 最保守 |
+| `standard`（默认）| A 全档(A1~A10) + B1/B3/B5/B6 | 推荐，解决 95% 问题 |
+| `aggressive` | standard + 预留 B2/B4/B7（当前未实现，等同 standard）| 团队约定后扩展 |
+
+**A 档（格式规范，必做，不改语义）**：
+
+| 编号 | 规则 |
+|---|---|
+| A1/A2 | 表格前/后加空行（GFM 表格渲染的关键）|
+| A3/A4 | 标题前/后加空行 |
+| A5/A6 | 代码块前/后加空行 |
+| A7 | 列表前加空行 |
+| A8 | 连续空行压缩为 1 个 |
+| A9 | 文末统一单换行 |
+| A10 | 行尾空白裁剪（**保留恰好 2 个尾空格的硬换行**）|
+| —  | 水平分隔线 `---`/`***`/`___` 前后加空行（避免上一行被误解析为 setext 标题）|
+
+**B 档（standard 默认含 B1/B3/B5/B6）**：
+
+| 编号 | 规则 | 说明 |
+|---|---|---|
+| B1 | HTML 残留剥离 | 清 `<svg>`/`<script>`/`<style>` 等噪音；**保留** `<details>/<sub>/<sup>/<br>/<mark>/<kbd>` 等有用标签 |
+| B3 | 分隔符规范化 | `***`/`___` → `---` |
+| B5 | YAML frontmatter 校验 | **只报告不修改**：缺 id/type/title/status/created/summary 时记入 violations |
+| B6 | 图片相对路径检测 | **只报告不修改**：相对路径图片文件不存在时记入 violations（需传 `file_dir`）|
+
+**C 档（全角空格/中英文空格/标点统一等"内容编辑"）：永不自动做**——属于内容编辑而非格式规范，交由人或专门任务处理。
+
+**安全保证**：
+- 仅规范正文，**不动 YAML frontmatter**；
+- **代码围栏（```/~~~）内的内容原样保留**，不会误改其中的表格符号或 `***`；
+- **幂等**：对已规范文件再次运行无变化。
+
+**fix-format 两步走：默认预览 → --apply 执行（落实"先看后改"）**：
+- **默认预览态**：`kb.py fix-format <目录>` **不改动任何文件**，只输出每个待改文件的改动行数 + **前 3 个 diff 片段（hunk）** + 只报告类 violations，末尾 `hint` 提示如何执行；
+- **执行态**：确认预览无误后，重跑并加 `--apply` 才实际写盘，并**默认自动重建对应向量**（sources/knowledge 按文件所属层自动判断）；
+- `--dry-run` 为兼容别名（默认已是预览，加不加都只预览）；
+- `--no-reindex` 仅在 `--apply` 时有意义：写盘但不重建向量（报告 `reindex.reason` 会提示需手动重建）；
+- 兜底：即使忘了重建，`kb.py audit` 的 **`manifest_hash_drift`** 检测项会发现"文件改了但向量未重建"的所有情况。
+
+> 推荐流程：`kb.py fix-format 01-sources`（看预览）→ 核对 diff → `kb.py fix-format 01-sources --apply`（执行）。
+
+### 4.4 性能与内存调优
+
+v1.2 起批处理（`batch-index`/`batch-ingest`）采用**流式 pipeline**，内存峰值可控，提供两个参数供不同机器调优：
+
+| 参数 | 默认值 | 作用 | 调优建议 |
+|---|---|---|---|
+| `--batch-size <N>` | 16 | fastembed **内部** embedding mini-batch（单次推 GPU/CPU 的条数）| 小内存/集显机器设 8；大内存独显机器可试 32；OOM 时自动降 |
+| `--pipeline-batch <N>` | 256 | **流式 pipeline** 单次 embed+upsert 的 chunks 数量（控制内存峰值关键）| 内存 < 8GB 设 64/128；16GB+ 内存 + 独显可试 512；**OOM 时内部自动减半重试** |
+| `--quiet` | 关 | 关闭 stderr 进度输出 | 日志采集场景 |
+| `--resume` | 关 | 断点续传（跳过 log_entries 已成功的 kb_id）| 进程崩溃后恢复重跑时用 |
+| `--force` | 关 | 忽略 manifest 强制全量重建 | 模板升级/模型更换时用 |
+
+**进度输出**：默认每 5 个文件打印 stderr 进度行（含 ok/failed/chunks/elapsed/eta/pipeline），stdout 保持 JSON 纯净。
+
+**OOM 自动降级**：若 `pipeline-batch` 太大导致 numpy/onnxruntime 内存分配失败，批处理会**自动减半重试**（256→128→64→32→16，最多 4 次），无需人工调参重试。降级时 stderr 会打印：
+```
+[index_vector] ⚠ 内存不足（batch=256），降级为 128 重试…
+```
+
+**GPU/CPU 可见性**：初始化 embedding 模型时 stderr 会打印实际 provider：
+```
+[embedding] dense=intfloat/multilingual-e5-large sparse=Qdrant/bm25 provider=DmlExecutionProvider (dense_dim=1024)
+```
+若看到 ⚠ 警告"DirectML GPU 不可用"，表示当前使用 CPU 推理（速度约为 GPU 的 1/2-1/3）。
+
+**audit 性能**：v1.2 起 `kb.py audit` 单遍扫描文件（消除重复 IO）+ metadata 分页+chunk0 过滤，大库巡检速度提升 3-4 倍，不会漏检。
 
 ## 5. 关键设计
 

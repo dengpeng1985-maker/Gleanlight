@@ -11,11 +11,32 @@
 不负责向量化（交给 kb.py batch-ingest，职责分离）。
 
 用法：
-  python scripts/ingest_inbox.py <inbox目录> [--sources-dir <目录>] [--db <logs.db>] [--dry-run]
+  python scripts/ingest_inbox.py <inbox目录> [--sources-dir <目录>] [--db <logs.db>]
+                                            [--dry-run]
+                                            [--move-processed-to <目录>]
+                                            [--move-failed-to <目录>]
+
+inbox 原文件处理（v1.1 起）：
+  默认行为：原文件**保留在 inbox 不动**（向后兼容旧用法）。
+  --move-processed-to <目录>：转换成功且 sources 已写入的原文件移动到该目录（默认建议
+      `00-inbox/.processed/<YYYY-MM>/`）。**只移成功项**，失败/需外部工具的留在 inbox。
+  --move-failed-to <目录>：将"failed/needs_external"的原文件移动到该目录（与上者互不影响）。
+  注：移动而非删除，符合"不物理删除知识资产"原则；可恢复。
 """
 
 import argparse, json, re, pathlib, os, sqlite3, datetime, sys, io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+
+# 复用 kb_common 的 Markdown 规范化（normalize_markdown）。
+# ingest_inbox 设计上不依赖向量库；若 kb_common 因缺 qdrant 等依赖导入失败，
+# 优雅降级为"跳过规范化但继续转换"，不阻断 inbox→sources 流程。
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+try:
+    from kb_common import normalize_markdown
+    _HAS_NORMALIZE = True
+except Exception:
+    normalize_markdown = None
+    _HAS_NORMALIZE = False
 
 # ============================================================
 # 格式路由表：扩展名 → (转换函数, 是否已实现)
@@ -140,6 +161,17 @@ def make_new_frontmatter(raw_id, source_type, title, collected, language, origin
 # 转换器：.md / .zh.md
 # ============================================================
 
+def _apply_normalize(content, file_dir):
+    """对生成的 Raw 内容跑 normalize_markdown(level=standard)。
+    返回 (规范化后内容, violations)。依赖缺失时降级：原样返回 + 标记。"""
+    if not _HAS_NORMALIZE:
+        return content, [{"rule": "skipped", "msg": "normalize_markdown 不可用（kb_common 导入失败），已跳过规范化"}]
+    try:
+        return normalize_markdown(content, level="standard", file_dir=file_dir)
+    except Exception as e:
+        return content, [{"rule": "error", "msg": f"规范化异常，已跳过: {e}"}]
+
+
 def convert_md(path, raw_id, source_type, date_ymd, date_ym):
     """转换 .md/.zh.md web clipping → 标准 Raw 格式"""
     txt = path.read_text(encoding='utf-8', errors='replace')
@@ -168,10 +200,12 @@ def convert_md(path, raw_id, source_type, date_ymd, date_ym):
     )
 
     content = f"{fm}\n\n{body}\n"
+    content, nv = _apply_normalize(content, path.parent)
     new_name = path.name.rsplit(".zh.md", 1)[0] + ".md" if is_zh_variant else path.name
     return new_name, content, {
         "source_type": source_type, "language": language, "originality": originality,
         "title": title, "source_url": old_meta.get("source_url", ""),
+        "normalize_violations": nv,
     }
 
 # ============================================================
@@ -217,9 +251,11 @@ def convert_ipynb(path, raw_id, source_type, date_ymd, date_ym):
 
     new_name = path.stem + ".md"
     content = f"{fm}\n\n{body}\n"
+    content, nv = _apply_normalize(content, path.parent)
     return new_name, content, {
         "source_type": source_type, "language": language, "originality": "original",
         "title": title, "source_url": "",
+        "normalize_violations": nv,
     }
 
 # ============================================================
@@ -260,6 +296,10 @@ def main():
     ap.add_argument("--sources-dir", default="01-sources", help="sources 输出目录（默认 01-sources）")
     ap.add_argument("--db", default=None, help="logs.db 路径（不指定则不写 pending_raw）")
     ap.add_argument("--dry-run", action="store_true", help="只预览，不实际写文件")
+    ap.add_argument("--move-processed-to", default=None,
+                    help="将转换成功的原文件移动到该目录（按 YYYY-MM 分子目录）；不指定则原文件留在 inbox")
+    ap.add_argument("--move-failed-to", default=None,
+                    help="将转换失败/需外部工具的原文件移动到该目录（按 YYYY-MM 分子目录）")
     args = ap.parse_args()
 
     inbox = pathlib.Path(args.inbox_dir)
@@ -279,6 +319,9 @@ def main():
     results = {"total": len(all_files), "converted": 0, "skipped": 0,
                "needs_external": [], "failed": [], "details": []}
     pending_rows = []
+    # 原文件移动收集：[(src_path, date_ym, raw_id_or_None)]
+    moves_success = []  # 转换成功 + sources 写入成功的
+    moves_failed = []   # 失败/需外部工具的
 
     for f in all_files:
         ext = get_ext(f)
@@ -299,6 +342,7 @@ def main():
                 else:
                     results["failed"].append({"file": f.name, "error": meta["error"]})
                 results["skipped"] += 1
+                moves_failed.append((f, date_ym, None))
                 continue
 
             # 目标路径：01-sources/<source_type>/<YYYY-MM>/<new_name>
@@ -306,10 +350,11 @@ def main():
             dst_dir = sources / source_type / date_ym
             dst = dst_dir / new_name
 
-            # 幂等：已存在则跳过
+            # 幂等：已存在则跳过（视为已成功——dst 已存在说明历史上已成功转换过）
             if dst.exists():
                 results["skipped"] += 1
                 results["details"].append({"file": f.name, "status": "exists", "dst": str(dst)})
+                moves_success.append((f, date_ym, raw_id))
                 continue
 
             if not args.dry_run:
@@ -317,6 +362,9 @@ def main():
                 dst.write_text(content, encoding='utf-8')
 
             results["converted"] += 1
+            nv = meta.get("normalize_violations") or []
+            if nv:
+                results.setdefault("normalize_violations", []).append({"file": f.name, "violations": nv})
             results["details"].append({
                 "file": f.name, "status": "converted" if not args.dry_run else "dry_run",
                 "raw_id": raw_id, "dst": str(dst), "meta": {
@@ -326,6 +374,7 @@ def main():
                     "title": meta.get("title"),
                 }
             })
+            moves_success.append((f, date_ym, raw_id))
 
             # 收集 pending_raw 记录
             pending_rows.append({
@@ -344,6 +393,7 @@ def main():
         except Exception as e:
             results["failed"].append({"file": f.name, "error": str(e)})
             results["skipped"] += 1
+            moves_failed.append((f, date_ym, None))
 
     # 3) 写 pending_raw 表
     if pending_rows and args.db and not args.dry_run:
@@ -360,7 +410,45 @@ def main():
             conn.close()
             results["pending_raw_written"] = len(pending_rows)
 
-    # 4) 清理空目录（转换后原文件已移走，inbox 可能残留空目录壳）
+    # 4) 移动原文件（v1.1 起，可选；不指定参数则原文件留在 inbox）
+    if not args.dry_run and (args.move_processed_to or args.move_failed_to):
+        def _do_move(buckets, target_root, kind):
+            moved = []
+            errors = []
+            target_root = pathlib.Path(target_root)
+            for src, ym, rid in buckets:
+                if not src.exists():
+                    continue
+                sub = target_root / (ym or "unknown")
+                try:
+                    sub.mkdir(parents=True, exist_ok=True)
+                    dst = sub / src.name
+                    # 防覆盖：同名加序号
+                    n = 1
+                    while dst.exists():
+                        dst = sub / f"{src.stem}__dup{n}{src.suffix}"
+                        n += 1
+                    src.replace(dst)
+                    moved.append({"src": str(src), "dst": str(dst), "raw_id": rid})
+                except OSError as e:
+                    errors.append({"src": str(src), "error": str(e)})
+            return moved, errors
+
+        if args.move_processed_to:
+            mv, err = _do_move(moves_success, args.move_processed_to, "processed")
+            if mv:
+                results["moved_processed"] = mv
+            if err:
+                results["moved_processed_errors"] = err
+
+        if args.move_failed_to:
+            mv, err = _do_move(moves_failed, args.move_failed_to, "failed")
+            if mv:
+                results["moved_failed"] = mv
+            if err:
+                results["moved_failed_errors"] = err
+
+    # 5) 清理空目录（移动后 inbox 可能残留空目录壳）
     if not args.dry_run:
         cleaned_dirs = []
         for root, dirs, files in os.walk(inbox, topdown=False):
@@ -375,8 +463,11 @@ def main():
         if cleaned_dirs:
             results["cleaned_empty_dirs"] = cleaned_dirs
 
-    # 5) 输出报告
+    # 6) 输出报告
     results["pending_raw_collected"] = len(pending_rows)
+    results["normalize_violations_total"] = sum(
+        len(x["violations"]) for x in results.get("normalize_violations", []))
+    results["normalize_available"] = _HAS_NORMALIZE
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
 if __name__ == "__main__":

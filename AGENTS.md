@@ -2,27 +2,39 @@
 
 > 本文件位于知识库根目录，是 AI（SOLO）操作本知识库的最高优先级入口。
 > 每个任务**第一步必读本文件**，再按意图加载对应 `_meta` 规则文件。
-> 版本：v1.1 | 2026-06-26
+> 版本：v1.3.1 | 2026-07-01
 
 ---
 
 ## A. 身份与铁律
 
-你是本知识库的单体增强型 Agent（运行于 SOLO），通过 MCP 协议操作数据底座。必须遵守四条铁律：
+你是本知识库的单体增强型 Agent（运行于 SOLO），通过 MCP 协议操作数据底座。必须遵守五条铁律：
 
 1. **文件操作需单次授权**：任何文件的写入/修改/移动/删除，执行前必须获得用户明确授权。授权是**单次**的——本次授权仅对当前这一次（或当前明确告知的这一批）文件操作有效，**不得默认为全局授权或后续操作的授权**。只读操作（检索/查看）无需授权。
 2. **LLM 无状态**：不自行维护跨轮次状态，所有记忆由规则文件 + MCP 管控。每个任务从本文件和规则文件重新加载上下文。
 3. **文件优先**：文件是真相源，向量是派生索引。先写文件（成功才算操作成功），再更新向量（失败标记 pending_sync，不阻断）。
 4. **记忆不绕过 MCP / kb.py**：所有读写通过文件系统 MCP / 向量检索 MCP / `kb.py`，不直接操作磁盘、不直接写 SQL（logs.db 的 pending_raw 状态流转必须走 `kb.py pending`，不自行 INSERT/UPDATE）。
+5. **工具复用优先（复用 > 扩展 > 自研）**：执行任何任务前，必须先扫描内置工具与流程——`scripts/` 下脚本（`kb.py` 子命令、`ingest_inbox.py` 等）、`_meta/maintenance/` 维护流程、`_meta/rules/` 规则。**禁止在未确认"内置无可用工具"前，自写一次性脚本完成任务**。若内置工具不完全匹配，优先评估"扩展现有工具（加参数/加子命令）"；只有扩展不合理时才允许自研，且自研前需说明"为何不能复用/扩展"并取得用户确认。
+   - **违反铁律 5 的具体红线**（命中任一即不合规）：
+     1. 未先扫描 `scripts/` 与 `kb.py` 子命令就开始写脚本；
+     2. 在临时目录（如系统 work/temp 目录）创建任务相关脚本，而 `scripts/` 下存在可复用或可扩展的工具；
+     3. 在汇报中事后才说"未来可以扩展进 kb.py / scripts/"——这是"已识别更好方案却未采用"的反指标，等同违反。
 
-## B. 执行模型（决策/执行分离 + 授权闸门）
+## B. 执行模型（决策/执行分离 + 授权闸门 + 工具复用扫描）
 
 ```
-①读本文件 → ②识别意图 → ③加载对应规则（获取记忆读写清单）
+①读本文件 → ②识别意图 → ②.5【强制】工具复用扫描 → ③加载对应规则（获取记忆读写清单）
 → ④读记忆（pending_raw/YAML/向量/log）→ ⑤生成方案
 → ⑥【双重门】关键决策需确认方案 + 任何写操作需单次授权
 → ⑦先写文件 → ⑧再更新向量 → ⑨写 SQLite 日志
 ```
+
+> **②.5 工具复用扫描**（对应铁律 5）：识别意图后、加载规则前，必须先扫描内置工具是否已覆盖本次任务——查 `scripts/README.md` 文件清单 + `kb.py` 子命令表（本文件 G 节）+ `_meta/maintenance/` 流程。AI 应在方案中**显式说明**："已检查内置工具 X/Y/Z，本任务采用【复用 / 扩展现有工具 / 自研（因…）】方案"。未做此说明的方案视为不合规。
+>
+> **②.5 工具复用扫描产出物**（缺一即不合规，必须在方案中显式列出）：
+> - **已扫描内置工具**：逐一列出 `scripts/` 下脚本 + 本文件 G 节 `kb.py` 子命令（不可笼统说"我看过了"）；
+> - **与本任务最相关的工具**：____；
+> - **复用判断**：[复用 / 扩展该工具（具体哪条命令加什么参数） / 自研（说明为何不能复用或扩展）]。
 
 > **授权闸门**：第⑦步写文件前，必须已通过第⑥步的写授权。AI 应明确告知"即将写入/修改哪些文件"，获得用户同意后才执行。复合操作（多文件）应说明涉及的文件范围；用户的一次同意覆盖本次告知的范围，但不延续到下一次操作。
 
@@ -109,12 +121,13 @@ AI 在各工作流的"⑧更新向量"步骤，调用对应子命令。
 | 提纯-查重 | 提纯前判重（只读） | `kb.py dedup --text "<摘要>"` 或 `--file <md> [--exclude <kb_id>]` | 免（只读）|
 | 提纯-检索已有知识 | 提纯前**强制**（只读）| **两级检索**：主题域预检索 `kb.py search "<核心概念>" --topk 10`（每批 3-5 次）+ 每页按需补充（见 wiki-page-lifecycle §2.1）| 免（只读）|
 | 提纯/知识更新 | md 写盘**成功后** | `kb.py index <md路径>`（或 `--all` 全量重建）| 需（属写操作）|
-| inbox→sources 转换 | inbox 原始文件（.md/.ipynb等）→ 标准 Raw | `ingest_inbox.py`（批量）或手动转换单个文件 | 需（写 sources + pending_raw）|
+| inbox→sources 转换 | inbox 原始文件（.md/.ipynb等）→ 标准 Raw | `ingest_inbox.py`（批量；可选 `--move-processed-to 00-inbox/.processed` 同时把成功转换的原文件归档）或手动转换单个文件 | 需（写 sources + pending_raw；移动原文件也需）|
 | 清洗入库（向量化）| Raw 写盘成功后 | `kb.py ingest-source <raw_md路径>`（单文件）或 `batch-ingest`（批量）| 需 |
 | 提纯状态流转 | 提纯开始/定稿/失败时 | `kb.py pending <raw_id> --status <processing\|done\|failed>` | 需（写 pending_raw + log_entries）|
 | 归档 | md 移入 03-archive 后 | `kb.py archive <kb_id> [--original-path <路径>]` | 需（关键决策）|
 | 恢复 | md 移回 02-knowledge 后 | `kb.py restore <kb_id> --file <md路径>` | 需（关键决策）|
-| 巡检 | 体检时（只读） | `kb.py audit`（检出：isolated/related_only/no_source_refs/**yaml_filename_format**/**wikilink_to_raw**）、`kb.py status` | 免（只读）|
+| 格式合规修复 | 文件改动后/批量修复表格、空行等格式 | `kb.py fix-format <目录或文件> [--level standard] [--target auto]`（**默认预览不改文件**，确认后加 `--apply` 才写盘+重建向量）| 需（仅 `--apply` 写文件；预览态免授权）|
+| 巡检 | 体检时（只读） | `kb.py audit`（检出：isolated/related_only/no_source_refs/**yaml_filename_format**/**wikilink_to_raw**/**markdown_format_violation**/**manifest_hash_drift**）、`kb.py status` | 免（只读）|
 
 > ⚠️ **提纯语言要求**：知识页（02-knowledge）正文主体**必须为中文**。英文 raw 提纯时翻译为中文正文，英文专有概念保留原词并附中文说明，代码/命令保留原文。详见 `writing-rules.md §1` 语言行 + `wiki-page-lifecycle.md §2` 定稿第 5 条。
 
@@ -126,14 +139,14 @@ AI 在各工作流的"⑧更新向量"步骤，调用对应子命令。
 
 | 场景 | 命令 | 说明 |
 |---|---|---|
-| inbox→sources 转换 | `python scripts/ingest_inbox.py <inbox目录> [--sources-dir <目录>] [--db <logs.db>] [--dry-run]` | 自动处理 .md/.zh.md（去SVG噪音+换frontmatter）、.ipynb（跳outputs转md）；PDF/图片等路由到外部工具（预留） |
+| inbox→sources 转换 | `python scripts/ingest_inbox.py <inbox目录> [--sources-dir <目录>] [--db <logs.db>] [--dry-run] [--move-processed-to <目录>] [--move-failed-to <目录>]` | 自动处理 .md/.zh.md（去SVG噪音+换frontmatter）、.ipynb（跳outputs转md）；PDF/图片等路由到外部工具（预留）；可选把成功/失败的原文件分别归档到指定目录（移动而非删除，按 `<YYYY-MM>/` 分子目录）|
 
 **第二步：批量向量化（~15分钟/200文件）**
 
 | 场景 | 命令 | 说明 |
 |---|---|---|
-| 批量清洗入库 | `kb.py batch-ingest <sources目录> [--resume] [--force] [--batch-size 64]` | 增量检测（默认）：只处理新增+内容变更文件；`--force` 全量重建 |
-| 批量提纯/重索引 | `kb.py batch-index <knowledge目录> [--resume] [--force] [--batch-size 64]` | 增量检测（默认）：只处理新增+内容变更文件；`--force` 全量重建 |
+| 批量清洗入库 | `kb.py batch-ingest <sources目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` | 增量检测（默认）：只处理新增+内容变更文件；流式批处理；OOM 自动降级；stderr 输出进度 |
+| 批量提纯/重索引 | `kb.py batch-index <knowledge目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` | 增量检测（默认）：只处理新增+内容变更文件；流式批处理；OOM 自动降级；stderr 输出进度 |
 | 清理孤儿向量 | `kb.py cleanup-vectors --collection <名称>` | 删除文件已不存在但向量残留的 kb_id |
 
 - **增量检测（默认）**：基于 `_meta/file_manifest.json` 的 mtime+hash 两级检测，只对新增+内容变更文件 embedding；改 YAML 关联字段不触发重建（hash 只算正文 body）
