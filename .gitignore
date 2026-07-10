@@ -24,6 +24,10 @@ _meta/file_manifest.json
 .DS_Store
 Thumbs.db
 
+# 本地备份文件
+* - backup.py
+* - backup.*
+
 # 说明：
 # - 模型缓存 .qdrant/fastembed_cache/（约4.3GB）建议保留在模板内，避免新库重下；
 #   如用 git 管理且嫌大，可在此放开注释忽略它，但新环境首次运行需联网重新下载。

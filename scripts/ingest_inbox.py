@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""ingest_inbox.py — inbox→sources 批量转换工具（预置）
+"""ingest_inbox.py — inbox→sources 批量转换工具（v1.4.2 修复递归扫描/辅助文件/幂等移动三bug）。
 
 功能：
   扫描 inbox 下所有文件，按格式路由转换，写入 01-sources 目录。
@@ -26,6 +26,11 @@ inbox 原文件处理（v1.1 起）：
 
 import argparse, json, re, pathlib, os, sqlite3, datetime, sys, io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+try:
+    import yaml
+    _HAS_YAML = True
+except ImportError:
+    yaml = None; _HAS_YAML = False
 
 # 复用 kb_common 的 Markdown 规范化（normalize_markdown）。
 # ingest_inbox 设计上不依赖向量库；若 kb_common 因缺 qdrant 等依赖导入失败，
@@ -62,7 +67,11 @@ ROUTING = {
     ".m4a":   ("asr_extract.py", "语音ASR"),
 }
 
-AUX_FILES = {"readme.md", "index.md", ".ds_store", "thumbs.db"}
+# 辅助文件/治理文件：不应被当作素材处理（大小写不敏感匹配文件名）
+AUX_FILES = {
+    "readme.md", "index.md", "agents.md", "changelog.md", ".gitignore",
+    ".ds_store", "thumbs.db", "desktop.ini",
+}
 
 # ============================================================
 # 工具函数
@@ -77,6 +86,27 @@ def get_ext(path):
 
 def is_aux(path):
     return path.name.lower() in AUX_FILES
+
+def _is_skippable_dir(path: pathlib.Path, inbox_root: pathlib.Path) -> bool:
+    """判断文件是否位于应跳过的目录下（脚本自身产物/缓存/隐藏目录）。
+
+    排除：
+    - 以 '.' 开头的隐藏目录（.processed/、.failed/、.venv/、.git/ 等）
+    - Python 缓存目录 __pycache__
+    这样避免递归扫描到之前 --move-processed-to/--move-failed-to 移动过去的文件，
+    防止重复处理和重复移动（README.md 被误移的根因之一）。
+    """
+    try:
+        rel_parts = path.relative_to(inbox_root).parts
+    except ValueError:
+        return False
+    # 目录部分（不含文件名）
+    dir_parts = rel_parts[:-1] if len(rel_parts) > 1 else ()
+    for p in dir_parts:
+        pl = p.lower()
+        if pl.startswith(".") or pl in ("__pycache__",):
+            return True
+    return False
 
 def extract_date_from_filename(name):
     """从文件名提取日期：2026-06-22_xxx → 20260622"""
@@ -116,14 +146,33 @@ def strip_svg_noise(body):
     return body.strip()
 
 def parse_old_frontmatter(txt):
-    """解析旧 web clipping frontmatter，返回 (meta_dict, body)"""
-    m = re.match(r'^---\n(.*?)\n---\n?(.*)$', txt, re.S)
-    if not m:
+    """解析旧 web clipping frontmatter，返回 (meta_dict, body)。
+    v1.3.2：优先 yaml.safe_load，缺 yaml 时回退正则（ingest_inbox 设计上不硬依赖 pyyaml）。"""
+    if not txt.startswith("---\n"):
         return {}, txt
-    fm, body = m.group(1), m.group(2)
+    end = txt.find("\n---\n", 4)
+    if end < 0:
+        if txt.endswith("\n---"):
+            return {}, txt[4:-4]
+        return {}, txt
+    fm_str, body = txt[4:end], txt[end+5:]
     meta = {}
+    if _HAS_YAML:
+        try:
+            data = yaml.safe_load(fm_str) or {}
+            if isinstance(data, dict):
+                meta["title"] = str(data.get("title","")).strip()
+                meta["source_url"] = str(data.get("source") or data.get("source_url","")).strip()
+                meta["author"] = str(data.get("author","")).strip()
+                meta["collected"] = (str(data.get("created") or data.get("published","")).strip()
+                                     or datetime.date.today().isoformat())
+                meta["description"] = str(data.get("description","")).strip()
+                return meta, body
+        except yaml.YAMLError:
+            pass  # 回退到正则
+    # 正则回退（兼容旧/破损 YAML）
     def field(k):
-        mm = re.search(rf'^{k}:\s*"?(.*?)"?\s*$', fm, re.M)
+        mm = re.search(rf'^{k}:\s*"?(.*?)"?\s*$', fm_str, re.M)
         return mm.group(1).strip() if mm else ""
     meta["title"] = field("title")
     meta["source_url"] = field("source")
@@ -308,8 +357,11 @@ def main():
         print(json.dumps({"error": f"inbox 不存在: {inbox}"}, ensure_ascii=False))
         return
 
-    # 1) 扫描所有文件（递归，跳过辅助文件）
-    all_files = sorted(f for f in inbox.rglob("*") if f.is_file() and not is_aux(f))
+    # 1) 扫描所有文件（递归，跳过辅助文件 + 跳过脚本自身产物/隐藏/缓存目录）
+    all_files = sorted(
+        f for f in inbox.rglob("*")
+        if f.is_file() and not is_aux(f) and not _is_skippable_dir(f, inbox)
+    )
     if not all_files:
         print(json.dumps({"message": "inbox 无文件可处理"}, ensure_ascii=False))
         return
@@ -354,7 +406,8 @@ def main():
             if dst.exists():
                 results["skipped"] += 1
                 results["details"].append({"file": f.name, "status": "exists", "dst": str(dst)})
-                moves_success.append((f, date_ym, raw_id))
+                # 不加入 moves_success：dst 已存在说明该文件历史上已成功处理过，
+                # 源文件若仍在 inbox 中是用户重复投放或上次误扫，不应再次移动
                 continue
 
             if not args.dry_run:
@@ -448,11 +501,13 @@ def main():
             if err:
                 results["moved_failed_errors"] = err
 
-    # 5) 清理空目录（移动后 inbox 可能残留空目录壳）
+    # 5) 清理空目录（移动后 inbox 可能残留空目录壳；跳过隐藏目录如 .processed/.git）
     if not args.dry_run:
         cleaned_dirs = []
         for root, dirs, files in os.walk(inbox, topdown=False):
             for d in dirs:
+                if d.startswith(".") or d in ("__pycache__",):
+                    continue  # 不清理隐藏/缓存目录，避免误删
                 dir_path = pathlib.Path(root) / d
                 try:
                     if not any(dir_path.iterdir()):

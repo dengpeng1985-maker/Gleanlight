@@ -78,21 +78,28 @@ D:\Apps\Python312\python.exe -m venv <KB路径>\.venv
 
 调用前缀：`.venv\Scripts\python.exe scripts\kb.py <子命令>`
 
-| 子命令 | 对应工作流 | 示例 |
-|---|---|---|
-| `search` | 检索对话/生成报告 | `kb.py search "什么是RAG" --topk 5 --status active` |
-| `index` | 提纯/知识更新 | `kb.py index <md>` 或 `kb.py index --all` |
-| `dedup` | 提纯查重 | `kb.py dedup --text "摘要"` 或 `--file <md> --exclude <kb_id>` |
-| `ingest-source` | 清洗入库 | `kb.py ingest-source <raw_md>` |
-| `batch-index` | **批量**提纯/重索引（增量 + 流式批处理） | `kb.py batch-index <knowledge目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` |
-| `batch-ingest` | **批量**清洗入库（增量 + 流式批处理） | `kb.py batch-ingest <sources目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` |
-| `archive` | 归档 | `kb.py archive <kb_id> --original-path <路径>` |
-| `restore` | 恢复 | `kb.py restore <kb_id> --file <md>` |
-| `fix-format` | 格式合规修复（**默认预览**，`--apply` 才执行） | `kb.py fix-format <目录或文件> [--level standard] [--apply] [--no-reindex] [--target auto]` |
-| `audit` | 巡检 | `kb.py audit`（文件↔向量一致性 + metadata 异常 + 格式合规 + manifest 漂移）|
-| `status` | 通用 | `kb.py status`（各 collection 点数 + 日志统计）|
-| `pending` | 提纯状态流转 | `kb.py pending <raw_id> --status <processing\|done\|failed>` |
-| `cleanup-vectors` | 清理孤儿向量 | `kb.py cleanup-vectors --collection <名称>` |
+> v1.4 起，`kb.py` 拆分为 `kb_search.py` / `kb_index.py` / `kb_quality.py` / `kb_admin.py` 四个子模块，命令行接口保持不变，便于维护和 Agent 单文件阅读。
+
+| 子命令 | 模块 | 对应工作流 | 示例 |
+|---|---|---|---|
+| `search` | search | 检索对话/生成报告 | `kb.py search "什么是RAG" --topk 5 --status active` |
+| `dedup` | search | 提纯查重 | `kb.py dedup --text "摘要"` 或 `--file <md> --exclude <kb_id>` |
+| `index` | index | 提纯/知识更新 | `kb.py index <md>` 或 `kb.py index --all` |
+| `ingest-source` | index | 清洗入库 | `kb.py ingest-source <raw_md>` |
+| `batch-index` | index | **批量**提纯/重索引（增量 + 流式批处理） | `kb.py batch-index <knowledge目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` |
+| `batch-ingest` | index | **批量**清洗入库（增量 + 流式批处理） | `kb.py batch-ingest <sources目录> [--force] [--resume] [--batch-size 16] [--pipeline-batch 256] [--quiet]` |
+| `archive` | index | 归档 | `kb.py archive <kb_id> --original-path <路径>` |
+| `restore` | index | 恢复 | `kb.py restore <kb_id> --file <md>` |
+| `cleanup-vectors` | index | 清理孤儿向量 | `kb.py cleanup-vectors --collection <名称>` |
+| `fix-format` | quality | 格式合规修复（**默认预览**，`--apply` 才执行） | `kb.py fix-format <目录或文件> [--level standard] [--apply] [--no-reindex] [--target auto]` |
+| `validate` | quality | 写盘前校验（frontmatter 语法/字段/id格式/关联/正文）| `kb.py validate <file> [--all] [--pre-write]` |
+| `finalize-check` | quality | 批量定稿审核（6条件：字段+来源+分节+查重+中文+血缘）| `kb.py finalize-check <dir> [--with-dedup] [--status draft]` |
+| `set-status` | quality | 批量改 status 字段（零 token；默认预览，`--apply` 执行）| `kb.py set-status <dir> --from draft --to active [--apply]` |
+| `check-ids` | quality | ID 冲突检查（含进度+字段缺失检测） | `kb.py check-ids [dir]` |
+| `audit` | quality | 巡检 | `kb.py audit`（一致性+metadata+血缘+格式+manifest+失败日志+重复风险+大小异常）|
+| `linkcheck` | quality | 悬空双链检测 | `kb.py linkcheck` |
+| `status` | admin | 通用 | `kb.py status`（各 collection 点数 + 日志统计）|
+| `pending` | admin | 提纯状态流转 | `kb.py pending <raw_id> --status <processing\|done\|failed>` |
 
 所有命令输出 JSON；写类命令自动写 `log_entries`，`search` 自动写 `search_log`。
 AI 调用规范见知识库根目录 `AGENTS.md` 第 G 节。

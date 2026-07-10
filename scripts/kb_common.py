@@ -16,6 +16,14 @@ from contextlib import contextmanager
 from qdrant_client import QdrantClient
 from fastembed import TextEmbedding, SparseTextEmbedding
 
+# v1.3.2：YAML frontmatter 解析改用 yaml.safe_load（兼容锚点/引用/引号/列表等标准语法）
+try:
+    import yaml as _yaml
+    _HAS_YAML = True
+except ImportError:
+    _yaml = None
+    _HAS_YAML = False
+
 # 知识库根 = 本文件所在 scripts/ 的上一级
 KB_ROOT = pathlib.Path(__file__).resolve().parent.parent
 QDRANT_PATH = str(KB_ROOT / ".qdrant")
@@ -172,6 +180,49 @@ def _split_frontmatter(text):
     return "", text
 
 
+def _parse_yaml_fm(fm_block):
+    """从含 --- 分隔符的 frontmatter 块中 yaml.safe_load 出 dict。
+    v1.3.2：兼容 YAML 锚点/引用/引号/列表等标准语法。
+    无 yaml 或解析失败时返回 None。"""
+    if not fm_block or not _HAS_YAML:
+        return None
+    # 去掉首尾 --- 分隔符
+    s = fm_block.strip()
+    if s.startswith("---"):
+        s = s[3:].strip()
+    if s.endswith("---"):
+        s = s[:-3].strip()
+    if not s:
+        return None
+    try:
+        data = _yaml.safe_load(s)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _check_b5_yaml(fm_block):
+    """B5 YAML 必填字段校验（v1.3.2 改用 yaml.safe_load，更准确）。
+    返回 violations list。优先 yaml 解析；无 yaml 时回退正则。"""
+    violations = []
+    required = ["id", "type", "title", "status", "created", "summary"]
+    data = _parse_yaml_fm(fm_block)
+    if data is not None:
+        # yaml 解析成功：检查字段是否存在且非空
+        for k in required:
+            v = data.get(k)
+            if v is None or (isinstance(v, str) and not v.strip()):
+                violations.append({"rule": "B5_yaml", "field": k,
+                                   "msg": f"frontmatter 缺字段或为空: {k}"})
+    else:
+        # 回退正则（无 yaml 或解析失败）
+        for k in required:
+            if not _re_nm.search(rf'^{k}:\s*\S', fm_block, _re_nm.M):
+                violations.append({"rule": "B5_yaml", "field": k,
+                                   "msg": f"frontmatter 缺字段或为空: {k}"})
+    return violations
+
+
 def _is_table_row(line):
     s = line.strip()
     return s.startswith("|") and s.count("|") >= 2
@@ -241,14 +292,11 @@ def normalize_markdown(text, level="standard", file_dir=None):
     fm, body = _split_frontmatter(text)
     violations = []
 
-    # ---- B5：YAML frontmatter 校验（只报告，不改）----
+    # ---- B5：YAML frontmatter 校验（只报告，不改）v1.3.2 改用 yaml.safe_load ----
     if do_b and fm:
-        required = ["id", "type", "title", "status", "created", "summary"]
-        for k in required:
-            if not _re_nm.search(rf'^{k}:\s*\S', fm, _re_nm.M):
-                violations.append({"rule": "B5_yaml", "field": k, "msg": f"frontmatter 缺字段或为空: {k}"})
+        violations.extend(_check_b5_yaml(fm))
 
-    # ---- B3：分隔符规范化（*** / ___ → ---）----  仅作用于非围栏区段
+    # ---- B3：分隔符规范化（*** / ___ -> ---）----  仅作用于非围栏区段
     if do_b:
         body = _map_outside_fences(
             body, lambda t: _re_nm.sub(r'^[ \t]*(\*\*\*+|___+)[ \t]*$', '---', t, flags=_re_nm.M))
@@ -401,12 +449,9 @@ def detect_format_violations(text, file_dir=None):
     violations = []
     fm, body = _split_frontmatter(text)
 
-    # B5 YAML 校验
+    # B5 YAML 校验（v1.3.2：改用 yaml.safe_load，兼容锚点/引用，检测更准确）
     if fm:
-        for k in ["id", "type", "title", "status", "created", "summary"]:
-            if not _re_nm.search(rf'^{k}:\s*\S', fm, _re_nm.M):
-                violations.append({"rule": "B5_yaml", "field": k,
-                                   "msg": f"frontmatter 缺字段或为空: {k}"})
+        violations.extend(_check_b5_yaml(fm))
 
     lines = body.split("\n")
     n = len(lines)

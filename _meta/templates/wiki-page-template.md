@@ -13,30 +13,31 @@
 ```yaml
 ---
 id: "kb-{{YYYYMMDD}}-{{HHMMSS}}"                  # 稳定标识
+title: "{{标题}}"                                  # 页面标题（与正文 H1 一致，向量 metadata 依赖此字段，必填）
 type: "{{type}}"                                  # concept/method/model/case/issue/claim/entity/tool
 domain: "{{domain}}"                              # 中文领域名（开放集合）
 status: "draft"                                   # draft/active/deprecated/archived
 maturity: "seedling"                              # seedling/growing/evergreen/decay
 created: "{{YYYY-MM-DDTHH:MM:SS+08:00}}"
 updated: "{{YYYY-MM-DDTHH:MM:SS+08:00}}"
-aliases:                                          # 2-5 个别名（检索消歧，标题与常见叫法不一致时强制）
+aliases:                                          # 2-5 个别名（检索消歧，标题与常见叫法不一致时强制；简单页可空）
   - "{{别名1}}"
 source_refs:                                      # 非空，填 raw-id（如 raw-20260622-001），不填文件名
   - "raw-{{YYYYMMDD}}-{{序号}}"
 upstream: []                                      # 上游 kb_id（如 kb-20260628-200001），不填文件名；写时需在正文给关联理由
 depends_on: []                                    # 强依赖 kb_id（如 kb-20260628-200001），不填文件名；写时需在正文给关联理由
 related: []                                       # 弱关联 kb_id（如 kb-20260628-200001），不填文件名
-tags:                                             # 3-7 个横向主题标签
+tags:                                             # 3-7 个横向主题标签（简单页可空）
   - "{{标签1}}"
 valid_until: null                                 # YYYY-MM-DD / null / unknown
 verification_status: "pending"                    # pending/verified/disputed
 conflict_status: "none"                           # none/detected/reviewing/resolved
-quality:                                          # 0-100 整数
+quality:                                          # 0-100 整数（按 quality-rules.md 计算）
   completeness: 0
   confidence: 0
   freshness: 0
-summary: "{{50-150字摘要，含2-3个查询关键词，不含换行}}"
 originality: "derivative"                         # original/derivative/reposted（继承自来源）
+summary: "{{50-150字摘要，含2-3个查询关键词，不含换行}}"
 ---
 ```
 
